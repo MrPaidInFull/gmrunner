@@ -1,3 +1,107 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4a809da..ead6d8c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -226,6 +226,9 @@ endif()
+ # tools/portmaster/). The Switch build uses switch/Makefile; iOS and Android are above.
+ set(GMR_TARGET desktop CACHE STRING "desktop or handheld")
+ add_executable(gmrunner ${HOST_SOURCES} src/platform/sdl/TargetDesktop.cpp src/platform/sdl/TargetHandheld.cpp)
++if(WIN32 AND TARGET SDL2::SDL2main)
++  target_link_libraries(gmrunner PRIVATE SDL2::SDL2main)
++endif()
+ target_link_libraries(gmrunner PRIVATE gmcore ${SDL2_TARGET} ${CMAKE_DL_LIBS})  # dlsym: newer SDL functions
+ if(GMR_TARGET STREQUAL "handheld")
+   target_compile_definitions(gmrunner PRIVATE GMR_HANDHELD)
+diff --git a/docs/MOBILE.md b/docs/MOBILE.md
+index f62727e..95667f3 100644
+--- a/docs/MOBILE.md
++++ b/docs/MOBILE.md
+@@ -30,8 +30,10 @@ Both builds use SDL2 built from its source release: `tools/fetch-deps.sh sdl2` p
+ - **The in-game menu** pauses the game: Resume, Controls (change what each button presses, per
+   controller: give controllers 2 to 4 keys of their own for co-op in games that only read the
+   keyboard; see [Button mapping](SWITCH.md#button-mapping)),
+-  On-screen controls, Menu shortcut and Exit game. It is the platform's own sheet (SwiftUI on
+-  iOS, Material 3 on Android), and saves to the game's `gmrunner.ini`. It opens with the
++  On-screen controls, Menu shortcut, Display (Smooth Scaling and Scanlines, both off by default;
++  iOS) and Exit game. It is the platform's own sheet (SwiftUI on iOS, Material 3 on Android), and
++  saves to the game's `gmrunner.ini` (for a game bundled inside the iOS app, which is read-only,
++  the settings go in the app's `Settings/<game>/gmrunner.ini`). It opens with the
+   floating button at the top of the screen, or as chosen under Menu shortcut (`menu_shortcut =`):
+   a three-finger tap (`fingers`), Android's back button (`back`), or only Start + Select
+   (`none`). Start and Select held together, on a controller or on the screen, always open it.
+diff --git a/docs/SWITCH.md b/docs/SWITCH.md
+index f8b55ce..20ea2e4 100644
+--- a/docs/SWITCH.md
++++ b/docs/SWITCH.md
+@@ -213,7 +213,8 @@ Put a `gmrunner.ini` next to the game's `data.win`:
+ 
+ ```ini
+ rotate = 0              ; 90 or 270 for vertical (TATE) play with the console on its side
+-filter = nearest        ; or linear
++filter = nearest        ; or linear: smooth scaling of the game image
++scanlines = off         ; on = dark scanlines over the game image, like an old TV
+ integer_scale = 0       ; 1 = only whole-number scaling (sharper, more border)
+ gamepad_to_keyboard = 1 ; 0 = buttons press no keys unless map_<button> says so
+ map_a = gp_face1 Z      ; what a button presses (see Button mapping); left out = chosen per game
+diff --git a/ios/GameMenu.swift b/ios/GameMenu.swift
+index c575ed5..d818af3 100644
+--- a/ios/GameMenu.swift
++++ b/ios/GameMenu.swift
+@@ -28,10 +28,13 @@ struct MenuController: Decodable {
+ 
+ struct MenuInfo: Decodable {
+     let ini: String
++    let dir: String  // the game's folder
+     let readsKeyboard: Bool
+     let readsGamepad: Bool
+     var touchMode: String
+     var shortcut: String
++    var smooth: Bool
++    var scanlines: Bool
+     var controllers: [MenuController]
+     let keys: [MenuTarget]
+     let pads: [MenuTarget]
+@@ -44,7 +47,7 @@ final class MenuModel: ObservableObject {
+ 
+     init(_ info: MenuInfo) {
+         self.info = info
+-        dir = URL(fileURLWithPath: info.ini).deletingLastPathComponent()
++        dir = URL(fileURLWithPath: info.dir)
+         title = GameStore.load(dir).title
+     }
+ 
+@@ -90,6 +93,16 @@ final class MenuModel: ObservableObject {
+         info.shortcut = value
+         GameStore.writeIniKey(dir, "menu_shortcut", value == "button" ? nil : value)
+     }
++
++    func setSmooth(_ on: Bool) {
++        info.smooth = on
++        GameStore.writeIniKey(dir, "filter", on ? "linear" : nil)
++    }
++
++    func setScanlines(_ on: Bool) {
++        info.scanlines = on
++        GameStore.writeIniKey(dir, "scanlines", on ? "on" : nil)
++    }
+ }
+ 
+ struct GameMenuView: View {
+@@ -124,6 +137,14 @@ struct GameMenuView: View {
+                 } footer: {
+                     Text("Start and Select held together on a controller always open this menu.")
+                 }
++                Section {
++                    Toggle("Smooth Scaling", isOn: Binding(get: { model.info.smooth }, set: model.setSmooth))
++                    Toggle("Scanlines", isOn: Binding(get: { model.info.scanlines }, set: model.setScanlines))
++                } header: {
++                    Text("Display")
++                } footer: {
++                    Text("Both are off by default. Smooth scaling blends the pixels when the game is scaled to the screen. Scanlines add dark lines like an old TV.")
++                }
+                 Section {
+                     Button(role: .destructive) { close(1) } label: { Label("Exit Game", systemImage: "xmark.circle") }
+                 }
 diff --git a/ios/Info.plist.in b/ios/Info.plist.in
 index 2bbebf7..5d4f2e7 100644
 --- a/ios/Info.plist.in
@@ -41,10 +145,91 @@ index 2bbebf7..5d4f2e7 100644
  	     Launcher.swift, which hands SDL's windows to it and forwards its lifecycle to SDL. -->
  	<key>UIApplicationSceneManifest</key>
 diff --git a/ios/Launcher.swift b/ios/Launcher.swift
-index 2561a6a..b1f5e24 100644
+index 2561a6a..889ffa3 100644
 --- a/ios/Launcher.swift
 +++ b/ios/Launcher.swift
-@@ -101,16 +101,25 @@ enum GameStore {
+@@ -13,6 +13,8 @@ struct GameEntry: Identifiable, Equatable {
+     var title: String
+     var icon: URL?
+     var shortcut = "button"  // how the in-game menu opens (menu_shortcut)
++    var smooth = false       // smooth scaling of the game image (filter = linear)
++    var scanlines = false    // scanlines over the game image (scanlines = on)
+     var id: String { dir.path }
+     var folderName: String { dir.lastPathComponent }
+ }
+@@ -38,7 +40,8 @@ enum GameStore {
+         let ini = readIni(dir)
+         let title = ini["title"].flatMap { $0.isEmpty ? nil : $0 } ?? dir.lastPathComponent
+         let icon = ini["icon"].map { dir.appendingPathComponent($0) }.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+-        return GameEntry(dir: dir, title: title, icon: icon, shortcut: ini["menu_shortcut"] ?? "button")
++        return GameEntry(dir: dir, title: title, icon: icon, shortcut: ini["menu_shortcut"] ?? "button",
++                         smooth: ini["filter"] == "linear", scanlines: ini["scanlines"] == "on")
+     }
+ 
+     // The ways the in-game menu can open besides Start + Select (the runner's GameMenu.cpp).
+@@ -50,6 +53,14 @@ enum GameStore {
+         writeIniKey(game.dir, "menu_shortcut", value == "button" ? nil : value)
+     }
+ 
++    static func setSmooth(_ game: GameEntry, _ on: Bool) {
++        writeIniKey(game.dir, "filter", on ? "linear" : nil)
++    }
++
++    static func setScanlines(_ game: GameEntry, _ on: Bool) {
++        writeIniKey(game.dir, "scanlines", on ? "on" : nil)
++    }
++
+     static func rename(_ game: GameEntry, _ title: String) {
+         let t = title.trimmingCharacters(in: .whitespaces)
+         writeIniKey(game.dir, "title", t.isEmpty || t == game.folderName ? nil : t)
+@@ -73,8 +84,28 @@ enum GameStore {
+         writeIniKey(game.dir, "icon", nil)
+     }
+ 
++    // Where the player's settings for a game are kept: its gmrunner.ini in the game's folder, or,
++    // for a game that came inside the app (its folder is read-only), in the app's Settings folder.
++    static func iniURL(_ dir: URL) -> URL {
++        let fm = FileManager.default
++        if fm.isWritableFile(atPath: dir.path) { return dir.appendingPathComponent("gmrunner.ini") }
++        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
++        return docs.appendingPathComponent("Settings").appendingPathComponent(dir.lastPathComponent)
++            .appendingPathComponent("gmrunner.ini")
++    }
++
+     static func readIni(_ dir: URL) -> [String: String] {
+-        guard let text = try? String(contentsOf: dir.appendingPathComponent("gmrunner.ini"), encoding: .utf8) else { return [:] }
++        let local = dir.appendingPathComponent("gmrunner.ini")
++        var out = parseIni(local)
++        let user = iniURL(dir)
++        if user.path != local.path {
++            for (k, v) in parseIni(user) { out[k] = v }
++        }
++        return out
++    }
++
++    static func parseIni(_ url: URL) -> [String: String] {
++        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+         var out: [String: String] = [:]
+         for line in text.split(whereSeparator: \.isNewline) {
+             guard let eq = line.firstIndex(of: "="), !line.hasPrefix("#"), !line.hasPrefix(";") else { continue }
+@@ -85,8 +116,14 @@ enum GameStore {
+ 
+     // Sets (or with nil removes) one key, keeping the file's other lines as they are.
+     static func writeIniKey(_ dir: URL, _ key: String, _ value: String?) {
+-        let url = dir.appendingPathComponent("gmrunner.ini")
+-        var lines = ((try? String(contentsOf: url, encoding: .utf8)) ?? "").components(separatedBy: "\n")
++        let url = iniURL(dir)
++        let local = dir.appendingPathComponent("gmrunner.ini")
++        if url.path != local.path {
++            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
++        }
++        var text = try? String(contentsOf: url, encoding: .utf8)
++        if text == nil && url.path != local.path { text = try? String(contentsOf: local, encoding: .utf8) }
++        var lines = (text ?? "").components(separatedBy: "\n")
+         if lines.last == "" { lines.removeLast() }
+         let i = lines.firstIndex { $0.split(separator: "=", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces) == key }
+         switch (value, i) {
+@@ -101,16 +138,25 @@ enum GameStore {
  
  final class LauncherModel: ObservableObject {
      let root: URL
@@ -72,7 +257,16 @@ index 2561a6a..b1f5e24 100644
  }
  
  // Liquid Glass on iOS 26, a material before.
-@@ -451,12 +460,28 @@ public func gmrIosSafeArea(_ window: UnsafeMutableRawPointer, _ insets: UnsafeMu
+@@ -375,6 +421,8 @@ struct LauncherView: View {
+             Label("In-Game Menu", systemImage: "line.3.horizontal.circle")
+         }
+         .pickerStyle(.menu)
++        Toggle("Smooth Scaling", isOn: Binding(get: { game.smooth }, set: { GameStore.setSmooth(game, $0); model.reload() }))
++        Toggle("Scanlines", isOn: Binding(get: { game.scanlines }, set: { GameStore.setScanlines(game, $0); model.reload() }))
+     }
+ 
+     private var empty: some View {
+@@ -451,12 +499,28 @@ public func gmrIosSafeArea(_ window: UnsafeMutableRawPointer, _ insets: UnsafeMu
      insets[3] = i.bottom
  }
  
@@ -139,6 +333,265 @@ index 15efefa..47f8fc0 100644
      std::vector<Path> paths;
      std::vector<Script> scripts;
      std::vector<int32_t> globalInit;
+diff --git a/src/platform/sdl/Files.cpp b/src/platform/sdl/Files.cpp
+index 494d331..004c509 100644
+--- a/src/platform/sdl/Files.cpp
++++ b/src/platform/sdl/Files.cpp
+@@ -1,4 +1,5 @@
+ // Game folders and paths.
++#include <cstdlib>
+ #include <sstream>
+ 
+ #include "data/DataWin.h"
+@@ -7,6 +8,21 @@
+ 
+ namespace gm::host {
+ 
++// The player's settings for the game in `gameDir`: its own gmrunner.ini when that folder can be
++// written, else in the app's Settings folder. Games that came inside the iOS app are read-only.
++std::string userIniPath(const std::string& gameDir) {
++    if (canWrite(gameDir)) return gameDir + "/gmrunner.ini";
++#if defined(GMR_MOBILE) && !defined(__ANDROID__)
++    std::string folder = gameDir;
++    size_t slash = folder.find_last_of('/');
++    if (slash != std::string::npos) folder = folder.substr(slash + 1);
++    const char* home = getenv("HOME");
++    return std::string(home ? home : ".") + "/Documents/Settings/" + folder + "/gmrunner.ini";
++#else
++    return gameDir + "/gmrunner.ini";
++#endif
++}
++
+ std::string findDataFile(const std::string& dir) {
+     // Windows, Linux (assets/), Android, iOS/macOS (app bundle) builds.
+     for (const char* n : {"data.win", "game.unx", "game.droid", "game.ios", "assets/game.unx", "assets/game.droid",
+diff --git a/src/platform/sdl/GameMenu.cpp b/src/platform/sdl/GameMenu.cpp
+index c365a22..da9c4da 100644
+--- a/src/platform/sdl/GameMenu.cpp
++++ b/src/platform/sdl/GameMenu.cpp
+@@ -10,13 +10,14 @@
+ #include "platform/sdl/Host.h"
+ #include "platform/sdl/Target.h"
+ #include "runtime/Runner.h"
++#include "util/Fs.h"
+ 
+ namespace gm::host {
+ 
+ namespace {
+ 
+ enum Page { MAIN, PLAYERS, CONTROLS, PICK };
+-enum Kind { RESUME, OPEN_CONTROLS, CONTROLLER_SETUP, TOUCH, SHORTCUT, EXIT, BACK, PLAYER, BUTTON, RESET, AUTO, NOTHING, PAD, KEY };
++enum Kind { RESUME, OPEN_CONTROLS, CONTROLLER_SETUP, TOUCH, SHORTCUT, SMOOTH, SCANLINES, EXIT, BACK, PLAYER, BUTTON, RESET, AUTO, NOTHING, PAD, KEY };
+ 
+ struct Row {
+     Kind kind;
+@@ -107,6 +108,7 @@ void setIni(const std::string& path, const std::string& key, const std::string&
+         found = true;
+     }
+     if (!found && !value.empty()) lines.push_back(key + " = " + value);
++    makeDirs(parentDir(path));  // the settings folder may not exist yet (bundled games on iOS)
+     std::ofstream out(path, std::ios::trunc);
+     for (auto& l : lines) out << l << "\n";
+     if (!out) fprintf(stderr, "[menu] cannot write %s\n", path.c_str());
+@@ -143,6 +145,8 @@ std::vector<Row> buildRows(const GameMenu& menu, const HostInput& in) {
+             rows.push_back({TOUCH, 0, "On-screen controls", modes[in.touchMode]});
+             rows.push_back({SHORTCUT, 0, "Menu shortcut", kShortcutLabels[menu.shortcut]});
+         }
++        rows.push_back({SMOOTH, 0, "Smooth scaling", menu.smooth ? "ON" : "OFF"});
++        rows.push_back({SCANLINES, 0, "Scanlines", menu.scanlines ? "ON" : "OFF"});
+         rows.push_back({EXIT, 0, "Exit game"});
+     } else if (menu.page == PLAYERS) {
+         // Which controller to set up: each has its own buttons (players 2-4 in games that only
+@@ -270,6 +274,9 @@ std::string menuJson(const GameMenu& menu, const HostInput& in) {
+     s += ",\"readsGamepad\":" + std::string(m.readsGamepad ? "true" : "false");
+     s += ",\"touchMode\":" + jsonString(touchModes[in.touchMode]);
+     s += ",\"shortcut\":" + jsonString(GameMenu::shortcutName(menu.shortcut));
++    s += ",\"smooth\":" + std::string(menu.smooth ? "true" : "false");
++    s += ",\"scanlines\":" + std::string(menu.scanlines ? "true" : "false");
++    s += ",\"dir\":" + jsonString(in.gameDir);
+     s += ",\"opener\":" + std::to_string(menu.opener);
+     s += ",\"controllers\":[";
+     for (int p = 0; p < Input::kPads; p++) {
+@@ -362,6 +369,14 @@ void activate(GameMenu& menu, HostInput& in, Runner& rt, const Row& row) {
+             while (!shortcutOffered(menu.shortcut));
+             setIni(in.iniPath, "menu_shortcut", menu.shortcut == GameMenu::FLOATING_BUTTON ? "" : kShortcutNames[menu.shortcut]);
+             break;
++        case SMOOTH:
++            menu.smooth = !menu.smooth;
++            setIni(in.iniPath, "filter", menu.smooth ? "linear" : "");
++            break;
++        case SCANLINES:
++            menu.scanlines = !menu.scanlines;
++            setIni(in.iniPath, "scanlines", menu.scanlines ? "on" : "");
++            break;
+         case EXIT: menu.exitRequested = true, menu.open = false; break;
+         case BACK:
+             if (menu.page == PICK) {
+diff --git a/src/platform/sdl/Host.h b/src/platform/sdl/Host.h
+index 5df4a21..0c852d7 100644
+--- a/src/platform/sdl/Host.h
++++ b/src/platform/sdl/Host.h
+@@ -47,6 +47,7 @@ struct RunOptions {
+     std::vector<std::tuple<long, int, double, double>> stickScript;  // frame, 0 left / 1 right, x, y ("F:RS:x;y")
+     int scale = 0;
+     bool linear = false;
++    bool scanlines = false;  // dark scanlines over the game image (gmrunner.ini scanlines = on)
+     bool integerScale = false;
+     int rotate = 0;
+     bool padToKeys = true;
+@@ -89,6 +90,9 @@ constexpr int kScriptPad = 200000;    // scripted pad buttons: kScriptPad + pad
+ std::string findDataFile(const std::string& dir);
+ // "a/b/../c/./d" -> "a/c/d" (keeps a leading "/").
+ std::string normalizePath(const std::string& path);
++// The player's settings for the game in `gameDir`: its own gmrunner.ini when that folder can be
++// written, else in the app's Settings folder (games that came inside the iOS app are read-only).
++std::string userIniPath(const std::string& gameDir);
+ // Whether the game reads the mouse at all (functions or built-in variables it references).
+ bool gameUsesMouse(const DataWin& dw);
+ 
+@@ -235,6 +239,8 @@ struct GameMenu {
+     bool open = false;
+     bool exitRequested = false;  // Exit game chosen
+     int shortcut = FLOATING_BUTTON;
++    bool smooth = false;     // smooth scaling of the game image (gmrunner.ini filter = linear)
++    bool scanlines = false;  // scanlines over the game image (gmrunner.ini scanlines = on)
+     HostInput* input = nullptr;
+ 
+     // Every SDL event comes here first; true when the menu took it.
+@@ -284,7 +290,9 @@ struct HostInput {
+     void update(Runner& rt, SdlPlatform& platform, const RunOptions& opt);
+     TouchPad touchPad;
+     GameMenu menu;
+-    std::string iniPath;  // the game's gmrunner.ini, where the menu saves
++    std::string gameDir;     // the game's folder
++    std::string baseIniPath; // the game's own gmrunner.ini (inside the app bundle for bundled games)
++    std::string iniPath;  // where the player's settings go (userIniPath), where the menu saves
+     int touchMode = 0;    // on-screen controls: 0 auto, 1 on, 2 off (as RunOptions::touchControls)
+     void decideTouchControls();  // after touchMode or the map changed
+     void reloadSettings();       // the game's gmrunner.ini again (a native menu changed it)
+diff --git a/src/platform/sdl/HostInput.cpp b/src/platform/sdl/HostInput.cpp
+index d1e38d4..6cf298c 100644
+--- a/src/platform/sdl/HostInput.cpp
++++ b/src/platform/sdl/HostInput.cpp
+@@ -326,7 +326,9 @@ HostInput::HostInput() {
+ 
+ void HostInput::setGame(const DataWin& dw, const RunOptions& opt) {
+     usesMouse = gameUsesMouse(dw);
+-    iniPath = opt.gameDir + "/gmrunner.ini";
++    iniPath = userIniPath(opt.gameDir);
++    gameDir = opt.gameDir;
++    baseIniPath = opt.gameDir + "/gmrunner.ini";
+     buttons.reset();
+     // Controllers 2-4 press only their own gamepad's buttons unless keys are chosen for them:
+     // the keyboard defaults are controller 1's.
+@@ -342,6 +344,8 @@ void HostInput::setGame(const DataWin& dw, const RunOptions& opt) {
+     touchMode = opt.touchControls;
+     decideTouchControls();
+     menu.shortcut = opt.menuShortcut;
++    menu.smooth = opt.linear;
++    menu.scanlines = opt.scanlines;
+     menu.open = menu.exitRequested = false;
+     for (auto& pad : stickKeys)
+         for (auto& k : pad) k.clear();
+@@ -354,6 +358,7 @@ void HostInput::setGame(const DataWin& dw, const RunOptions& opt) {
+ 
+ void HostInput::reloadSettings() {
+     RunOptions o;
++    if (iniPath != baseIniPath) loadConfig(baseIniPath, o);  // the game's own settings first
+     loadConfig(iniPath, o);
+     for (int p = 0; p < Input::kPads; p++) {
+         buttons.maps[p] = buttons.defaults[p];
+@@ -361,6 +366,8 @@ void HostInput::reloadSettings() {
+     }
+     touchMode = o.touchControls;
+     menu.shortcut = o.menuShortcut;
++    menu.smooth = o.linear;
++    menu.scanlines = o.scanlines;
+     decideTouchControls();
+ }
+ 
+diff --git a/src/platform/sdl/Main.cpp b/src/platform/sdl/Main.cpp
+index 5a65957..68a6d8a 100644
+--- a/src/platform/sdl/Main.cpp
++++ b/src/platform/sdl/Main.cpp
+@@ -203,6 +203,7 @@ int runOnce(int argc, char** argv) {
+         return 1;
+     }
+     loadConfig(opt.gameDir + "/gmrunner.ini", opt);
++    if (std::string userIni = userIniPath(opt.gameDir); userIni != opt.gameDir + "/gmrunner.ini") loadConfig(userIni, opt);
+     std::string dataPath = findDataFile(opt.gameDir);
+     if (dataPath.empty()) {
+         std::string where = opt.gameDir;
+@@ -309,7 +310,8 @@ int runOnce(int argc, char** argv) {
+         if (opt.smoke) rt->vm.loopLimit = 20000000;  // also guards start-up code (global scripts)
+         rt->audioOutput = !opt.recordAudio.empty();  // --record-audio mixes in the main loop
+         rt->start(!opt.headless);
+-        rt->gfx->presentLinear |= opt.linear;
++        rt->gfx->presentSmooth = opt.linear;
++        rt->gfx->presentScanlines = opt.scanlines;
+         rt->gfx->presentIntegerScale = opt.integerScale;
+         rt->gfx->presentRotation = opt.rotate;
+         rt->gfx->screenOverlay = [&input](Renderer& r, int w, int h) {
+@@ -425,6 +427,8 @@ int runOnce(int argc, char** argv) {
+             if (platform.window) {
+                 int w, h;
+                 platform.drawableSize(w, h);
++                rt->gfx->presentSmooth = input.menu.smooth;
++                rt->gfx->presentScanlines = input.menu.scanlines;
+                 rt->present(w, h);
+                 SDL_GL_SwapWindow(platform.window);
+             }
+@@ -455,6 +459,8 @@ int runOnce(int argc, char** argv) {
+         if (platform.window) {
+             int w, h;
+             platform.drawableSize(w, h);
++            rt->gfx->presentSmooth = input.menu.smooth;
++            rt->gfx->presentScanlines = input.menu.scanlines;
+             rt->present(w, h);
+             SDL_GL_SwapWindow(platform.window);
+         }
+@@ -455,6 +459,8 @@ int runOnce(int argc, char** argv) {
+diff --git a/src/platform/sdl/Options.cpp b/src/platform/sdl/Options.cpp
+index cee8a9e..e2b5b81 100644
+--- a/src/platform/sdl/Options.cpp
++++ b/src/platform/sdl/Options.cpp
+@@ -98,6 +98,7 @@ bool parseArgs(int argc, char** argv, RunOptions& opt, std::vector<std::string>&
+         else if (a == "--save-dir") opt.saveDir = next();
+         else if (a == "--scale") opt.scale = atoi(next().c_str());
+         else if (a == "--linear") opt.linear = true;
++        else if (a == "--scanlines") opt.scanlines = true;
+         else if (a == "--rotate") opt.rotate = atoi(next().c_str());
+         else if (a == "--input") parseScript(next(), opt, false);
+         else if (a == "--mouse-stick") {
+@@ -139,7 +140,7 @@ bool parseArgs(int argc, char** argv, RunOptions& opt, std::vector<std::string>&
+             printf("gmRunner %s\n", GMR_VERSION);
+             printf("usage: gmrunner [game dir] [--check] [--smoke] [--headless|--hidden] [--frames N] [--fast] [--mute]\n"
+                    "                [--screenshot F1,F2] [--screenshot-dir DIR] [--press F:KEY,...]\n"
+-                   "                [--input F:KEY:down|up,...] [--scale N] [--linear] [--rotate 90]\n"
++                   "                [--input F:KEY:down|up,...] [--scale N] [--linear] [--scanlines] [--rotate 90]\n"
+                    "                [--save-dir DIR] [--picker GAMES_DIR] [--touch-controls] [--map [p2_]BUTTON=TARGETS]\n"
+                    "       gmrunner [game dir] --check     report whether a game is likely to run\n"
+                    "debugging: --goto ROOM@F, --create OBJECT|SEQUENCE[:x:y]@F, --set OBJECT.VAR=N@F, --set global.VAR[I]=N@F,\n"
+@@ -166,6 +167,7 @@ void loadConfig(const std::string& path, RunOptions& o) {
+         bool b = v == "1" || v == "true" || v == "yes";
+         if (k == "scale") o.scale = atoi(v.c_str());
+         else if (k == "filter") o.linear = v == "linear";
++        else if (k == "scanlines") o.scanlines = b || v == "on";
+         else if (k == "integer_scale") o.integerScale = b;
+         else if (k == "rotate") o.rotate = atoi(v.c_str());
+         else if (k == "gamepad_to_keyboard") o.padToKeys = b;
+@@ -189,7 +191,11 @@ void loadConfig(const std::string& path, RunOptions& o) {
+         // Diagnostics, for the log file on a console: room changes and sounds, and every call to
+         // the listed engine functions with arguments and result (as GMR_TRACE_CALL).
+         else if (k == "trace") o.trace = b;
++#ifdef _WIN32
++        else if (k == "trace_calls") _putenv_s("GMR_TRACE_CALL", v.c_str());
++#else
+         else if (k == "trace_calls") setenv("GMR_TRACE_CALL", v.c_str(), 1);
++#endif
+     }
+ }
+ 
 diff --git a/src/runtime/Audio.cpp b/src/runtime/Audio.cpp
 index f2eb0fe..af876b0 100644
 --- a/src/runtime/Audio.cpp
@@ -161,8 +614,40 @@ index f2eb0fe..af876b0 100644
      auto it = groupIndex_.find(group);
      if (it == groupIndex_.end()) {
          auto& entries = groupIndex_[group];
+         try {
+             entries = readAudo(rt_.gameDir + "/", path);
+             onGroupLoaded(group,
+                 [&]() {
+                     const auto& gs = rt_.dw.audioGroups;
+                     if (group >= static_cast<size_t>(gs.size())) return;
+                     const auto& gname = gs[group];
+                     if (gname.empty()) return;
+                     std::string blocked;
+                     if (auto it2 = groupBlocked_.find(group); it2 != groupBlocked_.end()) {
+                         blocked = it2->second;
+                     }
+                     if (!blocked.empty()) {
+                         for (auto& v : canceledVoices) {
+                         }
+                     }
+                     (void)blocked;
+                 });
+         } catch (const std::exception&) {
+             // The group's data file is missing or unreadable: its sounds stay silent.
+             groupIndex_[group] = {};
+         }
+     }
+     if (it == groupIndex_.end() || index < 0 || index >= static_cast<int>(it->second.size())) return nullptr;
+     const auto& e = it->second[index];
+     uint64_t key = (static_cast<uint64_t>(group) << 32) | static_cast<uint32_t>(index);
+     if (auto k = groupCache_.find(key); k != groupCache_.end()) return k->second;
+     std::string gpath = rt_.gameDir + "/" + groupFileName(group);
+     auto blob = std::make_shared<std::vector<uint8_t>>(readBytes(gpath, e.offset, e.size));
+     groupCache_[key] = blob;
+     return blob;
+ }
 diff --git a/src/runtime/Audio.h b/src/runtime/Audio.h
-index 253b82a..79a890a 100644
+index 253b82a..79a8908 100644
 --- a/src/runtime/Audio.h
 +++ b/src/runtime/Audio.h
 @@ -140,8 +140,11 @@ private:
@@ -178,3 +663,137 @@ index 253b82a..79a890a 100644
  
      Runner& rt_;
      mutable std::mutex mu_;
+diff --git a/src/runtime/Graphics.cpp b/src/runtime/Graphics.cpp
+index 3c3aa12..dcfe1ba 100644
+--- a/src/runtime/Graphics.cpp
++++ b/src/runtime/Graphics.cpp
+@@ -2321,6 +2321,30 @@ void Graphics::drawFrame() {
+     drawingGui_ = false;
+ }
+ 
++// Dark horizontal lines over the presented game image, like an old TV: the lower part of every
++// game line's band on the screen. The touch controls and menu draw after this, clear of them.
++void Graphics::drawScanlines() {
++    if (presW_ <= 0 || presH_ <= 0 || winH_ <= 0) return;
++    const double x0 = presX_, x1 = presX_ + presW_, top = presY_, bottom = presY_ + presH_;
++    const double band = presH_ / winH_;
++    const uint32_t dark = packColor(0x000000, 0.30);
++    const uint32_t cs[4] = {dark, dark, dark, dark};
++    auto line = [&](double y0, double y1) {
++        double px[4] = {x0, x1, x1, x0};
++        double py[4] = {y0, y0, y1, y1};
++        drawQuad(r_.whiteTexture(), px, py, 0, 0, 1, 1, cs);
++    };
++    if (band < 1.5) {  // barely scaled up: every other screen row
++        for (double y = std::floor(top); y + 1 <= bottom; y += 2) line(y, y + 1);
++        return;
++    }
++    // One dark row per game line: the bottom half of its band on the screen.
++    for (int y = static_cast<int>(std::ceil(top)); y + 1 <= bottom; y++) {
++        double t = (y + 0.5 - top) / band;
++        if (t - std::floor(t) >= 0.5) line(y, y + 1);
++    }
++}
++
+ void Graphics::present(int screenW, int screenH) {
+     if (!enabled_ || !r_.targetExists(backbuffer_)) return;
+     screenW_ = screenW;
+@@ -2347,11 +2371,19 @@ void Graphics::present(int screenW, int screenH) {
+     presY_ = std::floor((screenH - dh) / 2);
+     presW_ = dw;
+     presH_ = dh;
+-    r_.setFiltering(presentLinear);
++    r_.setFiltering(presentLinear || presentSmooth);
+     double cx = presX_ + dw / 2, cy = presY_ + dh / 2;
+     double ww = winW_ * scale, hh = winH_ * scale;
+     drawTexRect4(r_.targetTexture(backbuffer_), winW_, winH_, 0, 0, winW_, winH_, -ww / 2, -hh / 2, ww, hh, cx, cy, 1, 1,
+                 presentRotation, 0xFFFFFF, 1);
++    if (presentScanlines) {
++        r_.flush();
++        r_.setBlend(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::FUNC_ADD);
++        r_.setFiltering(false);
++        drawScanlines();
++        r_.flush();
++        r_.setBlend(gl::ONE, gl::ZERO, gl::ONE, gl::ZERO, gl::FUNC_ADD);
++    }
+     if (overlayCursor) {
+         // An arrow pointing up-left: a black outline under a white body, sized like the screen.
+         double sx, sy;
+         drawQuad(r_.whiteTexture(), sx, sy, sx + sw, sy + sh, 0, 0, 1, 1, 0xFFFFFF, 0);
+         drawQuad(r_.whiteTexture(), sx, sy, sx + sw, sy + sh, 0, 0, 1, 1, 0x000000, 0);
+         drawQuad(r_.whiteTexture(), sx, sy, sx + sw, sy + sh, 0, 0, 1, 1, 0xFFFFFF, 0);
+diff --git a/src/runtime/Graphics.h b/src/runtime/Graphics.h
+index 4055b66..a2755fc 100644
+--- a/src/runtime/Graphics.h
++++ b/src/runtime/Graphics.h
+@@ -62,6 +62,8 @@ public:
+     // on-screen touch controls.
+     std::function<void(Renderer&, int screenW, int screenH)> screenOverlay;
+     bool presentLinear = false;
++    bool presentSmooth = false;     // host: smooth (linear) scaling of the game image (filter = linear)
++    bool presentScanlines = false;  // host: dark scanlines over the game image (scanlines = on)
+     bool presentIntegerScale = false;
+     int presentRotation = 0;  // 0 or 90/270 for vertical (TATE) handheld play
+     bool readBackbuffer(std::vector<uint8_t>& rgba, int& w, int& h);
+@@ -349,6 +351,7 @@ private:
+     void drawTexRect4(uint32_t tex, int texW, int texH, double sx, double sy, double sw, double sh, double lx,
+                       double ly, double lw, double lh, double x, double y, double xs, double ys, double rot,
+                       const uint32_t (&packed)[4]);
++    void drawScanlines();  // over the presented game image
+     struct TargetState {
+         int target;
+         int vpX, vpY, vpW, vpH;
+         int curFbo, curVp[4];
+         uint32_t curTex;
+         uint32_t boundTex;
+         bool enabled;
+         bool hasTarget;
+         bool saved;
+         int lastW, lastH;
+         int lastScreenW, lastScreenH;
+         uint32_t savedFbo, cachedFbo;
+         double savedVp[4]{};
+     };
+diff --git a/src/util/Fs.h b/src/util/Fs.h
+index e48f932..50ae915 100644
+--- a/src/util/Fs.h
++++ b/src/util/Fs.h
+@@ -4,6 +4,9 @@
+ #include <dirent.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#ifdef _WIN32
++#include <io.h>
++#endif
+ 
+ #include <cstdint>
+ #include <cstdio>
+@@ -29,7 +32,11 @@ inline void makeDirs(const std::string& path) {
+         if (j == std::string::npos) j = path.size();
+         if (j > i) {
+             cur += path.substr(i, j - i);
++#ifdef _WIN32
++            mkdir(cur.c_str());
++#else
+             mkdir(cur.c_str(), 0755);
++#endif
+             cur += '/';
+         }
+         i = j + 1;
+@@ -65,6 +72,16 @@ inline bool isDir(const std::string& path) {
+     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+ }
+ 
++// Whether this program may create files in `path` (a folder): false for read-only places such as
++// the app bundle on iOS.
++inline bool canWrite(const std::string& path) {
++#ifdef _WIN32
++    return _access(path.c_str(), 2) == 0;
++#else
++    return access(path.c_str(), W_OK) == 0;
++#endif
++}
++
+ // rm -r (directory_destroy).
+ inline void removeTree(const std::string& path) {
+     if (DIR* d = opendir(path.c_str())) {
