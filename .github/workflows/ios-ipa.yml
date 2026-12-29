@@ -1,5 +1,6 @@
 # Builds the unsigned iOS app (dist/ios/gmRunner.ipa) on a macOS runner, on demand.
-# Applies dt2-ios.patch first: Digital Tamers 2 audio group file names + games bundled in the app.
+# Applies dt2-ios.patch first: Digital Tamers 2 audio group file names, games bundled in the app,
+# and the Smooth Scaling / Scanlines display filters.
 name: iOS IPA
 
 on:
@@ -17,6 +18,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Apply the Digital Tamers 2 patch
         run: |
+          cat dt2-ios.part0 dt2-ios.part1 dt2-ios.part2 dt2-ios.part3 | base64 -D | gunzip > dt2-ios.patch
+          echo "32f4059c1ac3785a62f8ce68022e7d34de86c62f202a9789e0378a091a739a83  dt2-ios.patch" | shasum -a 256 -c -
           git apply --check dt2-ios.patch
           git apply dt2-ios.patch
           git -c user.name=github-actions -c user.email=actions@github.com commit -am "Apply Digital Tamers 2 patch"
