@@ -1,14 +1,8 @@
-# Every push and pull request: builds the desktop runner and checks it with the GameMaker feature
-# tests (tests/gmtest, compared with results from GameMaker's own runner), and builds the Switch
-# version. Tests with whole games stay local: games can't be shared (see CONTRIBUTING.md).
-#
-# Only standard GitHub-hosted machines here and in packages.yml: they are free for public
-# repositories, the "larger" ones (-large, -xlarge) never are.
+# Builds the desktop runner and checks it with the GameMaker feature tests, and builds the Switch
+# version. Fork: runs on demand (workflow_dispatch) or on pull requests only.
 name: CI
 
 on:
-  push:
-    branches: ['**']
   pull_request:
   workflow_dispatch:
 
