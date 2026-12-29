@@ -11,7 +11,7 @@ permissions:
 jobs:
   ios:
     name: iOS IPA
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
