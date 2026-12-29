@@ -1,0 +1,180 @@
+diff --git a/ios/Info.plist.in b/ios/Info.plist.in
+index 2bbebf7..5d4f2e7 100644
+--- a/ios/Info.plist.in
++++ b/ios/Info.plist.in
+@@ -5,7 +5,7 @@
+ 	<key>CFBundleDevelopmentRegion</key>
+ 	<string>en</string>
+ 	<key>CFBundleDisplayName</key>
+-	<string>gmRunner</string>
++	<string>Digital Tamers 2</string>
+ 	<key>CFBundleExecutable</key>
+ 	<string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+ 	<key>CFBundleIdentifier</key>
+@@ -29,6 +29,28 @@
+ 	<true/>
+ 	<key>LSApplicationCategoryType</key>
+ 	<string>public.app-category.games</string>
++	<!-- App icon: loose PNGs put at the top of the app bundle by the packaging step. -->
++	<key>CFBundleIcons</key>
++	<dict>
++		<key>CFBundlePrimaryIcon</key>
++		<dict>
++			<key>CFBundleIconFiles</key>
++			<array>
++				<string>AppIcon60x60</string>
++			</array>
++		</dict>
++	</dict>
++	<key>CFBundleIcons~ipad</key>
++	<dict>
++		<key>CFBundlePrimaryIcon</key>
++		<dict>
++			<key>CFBundleIconFiles</key>
++			<array>
++				<string>AppIcon60x60</string>
++				<string>AppIcon76x76</string>
++			</array>
++		</dict>
++	</dict>
+ 	<!-- The scene lifecycle (required since iOS 27): one window scene, GMRSceneDelegate in
+ 	     Launcher.swift, which hands SDL's windows to it and forwards its lifecycle to SDL. -->
+ 	<key>UIApplicationSceneManifest</key>
+diff --git a/ios/Launcher.swift b/ios/Launcher.swift
+index 2561a6a..b1f5e24 100644
+--- a/ios/Launcher.swift
++++ b/ios/Launcher.swift
+@@ -101,16 +101,25 @@ enum GameStore {
+ 
+ final class LauncherModel: ObservableObject {
+     let root: URL
++    let bundled: URL?  // games that came inside the app (read-only), listed next to the ones in Documents
+     @Published var games: [GameEntry] = []
+     @Published var grid: Bool { didSet { UserDefaults.standard.set(grid, forKey: "grid") } }
+     var onPlay: (GameEntry) -> Void = { _ in }
+ 
+-    init(root: URL) {
++    init(root: URL, bundled: URL? = nil) {
+         self.root = root
++        self.bundled = bundled
+         grid = UserDefaults.standard.object(forKey: "grid") as? Bool ?? true
+     }
+ 
+-    func reload() { games = GameStore.scan(root) }
++    func reload() {
++        var all = GameStore.scan(root)
++        if let b = bundled {
++            let names = Set(all.map { $0.folderName })
++            all += GameStore.scan(b).filter { !names.contains($0.folderName) }
++        }
++        games = all.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
++    }
+ }
+ 
+ // Liquid Glass on iOS 26, a material before.
+@@ -451,12 +460,28 @@ public func gmrIosSafeArea(_ window: UnsafeMutableRawPointer, _ insets: UnsafeMu
+     insets[3] = i.bottom
+ }
+ 
++// A game that ships inside the app may come with saves (Saves/ in the bundle). The first time
++// the app opens, copy them into the app's folder; after that the player's own saves are kept.
++func seedBundledSaves(into root: URL) {
++    let fm = FileManager.default
++    let bundled = Bundle.main.bundleURL.appendingPathComponent("Saves")
++    let dest = root.appendingPathComponent("Saves")
++    var isDir: ObjCBool = false
++    guard fm.fileExists(atPath: bundled.path, isDirectory: &isDir), isDir.boolValue,
++          !fm.fileExists(atPath: dest.path) else { return }
++    try? fm.copyItem(at: bundled, to: dest)
++}
++
+ // Called by the runner (TargetMobile.cpp) on the main thread before each game: shows the launcher
+ // in a window of its own and runs the main run loop until a game is chosen, then hides it again
+ // for SDL's window. Writes the game folder into `out`; returns 1.
+ @_cdecl("gmr_ios_run_launcher")
+ public func gmrIosRunLauncher(_ root: UnsafePointer<CChar>, _ out: UnsafeMutablePointer<CChar>, _ outSize: Int32) -> Int32 {
+-    let model = LauncherModel(root: URL(fileURLWithPath: String(cString: root)))
++    let rootURL = URL(fileURLWithPath: String(cString: root))
++    seedBundledSaves(into: rootURL)
++    let bundledGames = Bundle.main.bundleURL.appendingPathComponent("Games")
++    let hasBundled = FileManager.default.fileExists(atPath: bundledGames.path)
++    let model = LauncherModel(root: rootURL, bundled: hasBundled ? bundledGames : nil)
+     model.reload()
+     var chosen: String?
+     model.onPlay = { chosen = $0.dir.path }
+diff --git a/src/data/DataWin.cpp b/src/data/DataWin.cpp
+index a97457f..4b24d86 100644
+--- a/src/data/DataWin.cpp
++++ b/src/data/DataWin.cpp
+@@ -918,7 +918,19 @@ void DataWin::parseAUDO(uint32_t o) {
+ }
+ 
+ void DataWin::parseAGRP(uint32_t o) {
+-    pointerList(o, [&](uint32_t, uint32_t p) { audioGroups.push_back(r_.str(r_.u32(p))); });
++    pointerList(o, [&](uint32_t, uint32_t p) {
++        audioGroups.push_back(r_.str(r_.u32(p)));
++        // GameMaker 2024+ writes each group as two string pointers: the group name and the file
++        // name of its data (e.g. "ag_Music.dat"). Older data.win files have only the name.
++        std::string_view file;
++        try {
++            file = r_.str(r_.u32(p + 4));
++            if (file.size() < 4 || file.substr(file.size() - 4) != ".dat") file = {};
++        } catch (const FormatError&) {
++            file = {};
++        }
++        audioGroupFiles.push_back(file);
++    });
+ }
+ 
+ void DataWin::parsePATH(uint32_t o) {
+diff --git a/src/data/DataWin.h b/src/data/DataWin.h
+index 15efefa..47f8fc0 100644
+--- a/src/data/DataWin.h
++++ b/src/data/DataWin.h
+@@ -537,6 +537,7 @@ public:
+     std::vector<Sound> sounds;
+     std::vector<AudioBlob> audio;
+     std::vector<std::string_view> audioGroups;
++    std::vector<std::string_view> audioGroupFiles;  // GameMaker 2024+: each group's data file name (e.g. "ag_Music.dat")
+     std::vector<Path> paths;
+     std::vector<Script> scripts;
+     std::vector<int32_t> globalInit;
+diff --git a/src/runtime/Audio.cpp b/src/runtime/Audio.cpp
+index f2eb0fe..af876b0 100644
+--- a/src/runtime/Audio.cpp
++++ b/src/runtime/Audio.cpp
+@@ -320,8 +320,16 @@ Audio::Asset* Audio::asset(int sound) {
+ // GMS2 keeps non-default audio groups in audiogroupN.dat next to data.win (a FORM file with
+ // an AUDO chunk). The first use reads the chunk list and the AUDO entry table; each sound's
+ // bytes are then read on their own (games ship groups of well over 100 MB).
++std::string Audio::groupFileName(int group) const {
++    if (group >= 0 && static_cast<size_t>(group) < rt_.dw.audioGroupFiles.size()) {
++        const auto& f = rt_.dw.audioGroupFiles[group];
++        if (!f.empty()) return std::string(f);
++    }
++    return "audiogroup" + std::to_string(group) + ".dat";
++}
++
+ std::shared_ptr<std::vector<uint8_t>> Audio::groupBlob(int group, int index) {
+-    std::string path = rt_.gameDir + "/audiogroup" + std::to_string(group) + ".dat";
++    std::string path = rt_.gameDir + "/" + groupFileName(group);
+     auto it = groupIndex_.find(group);
+     if (it == groupIndex_.end()) {
+         auto& entries = groupIndex_[group];
+diff --git a/src/runtime/Audio.h b/src/runtime/Audio.h
+index 253b82a..79a890a 100644
+--- a/src/runtime/Audio.h
++++ b/src/runtime/Audio.h
+@@ -140,8 +140,11 @@ private:
+     std::unique_ptr<Source> openSource(int sound);
+     Voice* voice(int id);
+ 
+-    // A sound's data from audiogroupN.dat (read from the file when needed), or null.
++    // A sound's data from the group's data file (read from the file when needed), or null.
+     std::shared_ptr<std::vector<uint8_t>> groupBlob(int group, int index);
++    // The group's data file name: the one stored in data.win (GameMaker 2024+, e.g. "ag_Music.dat"),
++    // or audiogroupN.dat for older games.
++    std::string groupFileName(int group) const;
+ 
+     Runner& rt_;
+     mutable std::mutex mu_;
