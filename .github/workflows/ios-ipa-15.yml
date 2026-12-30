@@ -22,6 +22,10 @@ jobs:
           echo "32f4059c1ac3785a62f8ce68022e7d34de86c62f202a9789e0378a091a739a83  dt2-ios.patch" | shasum -a 256 -c -
           git apply --check dt2-ios.patch
           git apply dt2-ios.patch
+          cat dt2-ios-json.part0 | base64 -D | gunzip > dt2-ios-json.patch
+          echo "40c10144cee604f6e3b43accfe7ead2ebe0298d800a050f3350e6cb1d2c3aad8  dt2-ios-json.patch" | shasum -a 256 -c -
+          git apply --check dt2-ios-json.patch
+          git apply dt2-ios-json.patch
           git -c user.name=github-actions -c user.email=actions@github.com commit -am "Apply Digital Tamers 2 patch"
       - run: tools/fetch-deps.sh sdl2
       - run: tools/release.sh --unsigned --part ios
