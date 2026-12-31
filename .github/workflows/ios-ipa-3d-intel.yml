@@ -34,6 +34,8 @@ jobs:
           grep -n "PRODUCT_BUNDLE_IDENTIFIER" CMakeLists.txt
           grep -n -A1 "CFBundleDisplayName" ios/Info.plist.in
           grep -n -A1 "CFBundleName" ios/Info.plist.in
+          git add CMakeLists.txt ios/Info.plist.in
+          git -c user.name=github-actions -c user.email=actions@github.com commit -m "Digital Tamers 2 3D: own app ID and name"
       - run: tools/fetch-deps.sh sdl2
       - run: tools/release.sh --unsigned --part ios
       - name: Show what was built
