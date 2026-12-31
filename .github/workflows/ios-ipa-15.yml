@@ -23,7 +23,7 @@ jobs:
           git apply --check dt2-ios.patch
           git apply dt2-ios.patch
           cat dt2-ios-json.part0 | base64 -D | gunzip > dt2-ios-json.patch
-          echo "40c10144cee604f6e3b43accfe7ead2be0298d800a050f3350e6cb1d2c3aad8  dt2-ios-json.patch" | shasum -a 256 -c -
+          echo "40c10144cee604f6e3b43accfe7ead2ebe0298d800a050f3350e6cb1d2c3aad8  dt2-ios-json.patch" | shasum -a 256 -c -
           git apply --check dt2-ios-json.patch
           git apply dt2-ios-json.patch
           git add -A
