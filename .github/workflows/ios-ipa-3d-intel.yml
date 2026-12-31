@@ -1,0 +1,46 @@
+# Builds the separate Digital Tamers 2 3D app: the same Digital Tamers 2 patch as ios-ipa-15intel.yml,
+# but with its own app ID (org.gmrunner.dt2-3d) and name (Digital Tamers 2 3D), so it installs
+# next to the old app on the iPhone.
+name: iOS IPA 3D (macos-15-intel)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: iOS IPA 3D (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use the newest Xcode 26
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)" && xcodebuild -version
+      - name: Apply the Digital Tamers 2 patch
+        run: |
+          cat dt2-ios.part0 dt2-ios.part1 dt2-ios.part2 dt2-ios.part3 | base64 -D | gunzip > dt2-ios.patch
+          echo "edf8eb702e8e3cd9c6c0b1b1dac552435ac61555e50d9711f1e88eff687efa00  dt2-ios.patch" | shasum -a 256 -c -
+          git apply --check dt2-ios.patch
+          git apply dt2-ios.patch
+          git add -A
+          git -c user.name=github-actions -c user.email=actions@github.com commit -m "Apply Digital Tamers 2 patch"
+      - name: Give the 3D app its own app ID and name
+        run: |
+          perl -pi -e 's/org\.gmrunner\.app/org.gmrunner.dt2-3d/' CMakeLists.txt
+          perl -pi -e 's#<string>gmRunner</string>#<string>Digital Tamers 2 3D</string>#' ios/Info.plist.in
+          perl -pi -e 's#<string>Digital Tamers 2</string>#<string>Digital Tamers 2 3D</string>#' ios/Info.plist.in
+          grep -n "PRODUCT_BUNDLE_IDENTIFIER" CMakeLists.txt
+          grep -n -A1 "CFBundleDisplayName" ios/Info.plist.in
+          grep -n -A1 "CFBundleName" ios/Info.plist.in
+      - run: tools/fetch-deps.sh sdl2
+      - run: tools/release.sh --unsigned --part ios
+      - name: Show what was built
+        run: find dist -type f -exec ls -la {} +
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa-3d-intel
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 3
